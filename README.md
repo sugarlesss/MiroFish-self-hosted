@@ -93,13 +93,13 @@ Click the image to watch MiroFish's deep prediction of the lost ending based on 
 
 ## 🚀 Quick Start
 
-### Option 1: Source Code Deployment (Recommended)
+### Option 1: Develop from Source
 
 #### Prerequisites
 
 | Tool | Version | Description | Check Installation |
 |------|---------|-------------|-------------------|
-| **Node.js** | 18+ | Frontend runtime, includes npm | `node -v` |
+| **Node.js** | 22.12+ | Frontend runtime, includes npm | `node -v` |
 | **Python** | ≥3.11, ≤3.12 | Backend runtime | `python --version` |
 | **uv** | Latest | Python package manager | `uv --version` |
 
@@ -115,16 +115,13 @@ cp .env.example .env
 **Required Environment Variables:**
 
 ```env
-# LLM API Configuration (supports any LLM API with OpenAI SDK format)
-# Recommended: Alibaba Qwen-plus model via Bailian Platform: https://bailian.console.aliyun.com/
-# High consumption, try simulations with fewer than 40 rounds first
+# Any OpenAI-compatible endpoint can be used here
 LLM_API_KEY=your_api_key
-LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-LLM_MODEL_NAME=qwen-plus
+LLM_BASE_URL=https://api.commandcode.ai/provider/v1
+LLM_MODEL_NAME=deepseek/deepseek-v4.1-flash
 
-# Zep Cloud Configuration
-# Free monthly quota is sufficient for simple usage: https://app.getzep.com/
-ZEP_API_KEY=your_zep_api_key
+# Local knowledge graph (default)
+GRAPH_BACKEND=sqlite
 ```
 
 #### 2. Install Dependencies
@@ -162,19 +159,29 @@ npm run backend   # Start backend only
 npm run frontend  # Start frontend only
 ```
 
-### Option 2: Docker Deployment
+### Option 2: Docker Compose (Recommended)
+
+Copy the environment template and provide your OpenAI-compatible URL, API key, and model ID.
 
 ```bash
-# 1. Configure environment variables (same as source deployment)
-cp .env.example .env
-
-# 2. Pull image and start
-docker compose up -d
+cp -n .env.example .env
+# Edit .env before starting
+docker compose up -d --build --wait
 ```
 
-Reads `.env` from root directory by default, maps ports `3000 (frontend) / 5001 (backend)`
+Open [MiroFish](http://localhost:52371). Compose builds the frontend and backend from this checkout. SQLite graph data, uploads, simulations, and reports persist in the `app_data` volume. The default port binds to loopback and can be changed with `MIROFISH_PORT`.
 
-> Mirror address for faster pulling is provided as comments in `docker-compose.yml`, replace if needed.
+#### Upgrade an existing Compose deployment
+
+If your previous deployment stored data in `backend/uploads`, stop its containers and set `MIROFISH_UPLOADS_SOURCE=./backend/uploads` in this checkout's `.env`. Use the original directory's absolute path if it lives outside this checkout. Run `docker compose up -d --build --wait` to read the existing projects, simulations, and reports from that directory. If those projects use Zep Cloud, keep `GRAPH_BACKEND=zep` and the existing `ZEP_API_KEY` to query their original graphs.
+
+The SQLite backend needs no Zep Cloud credentials. It uses the configured LLM to extract entities and relationships, and uses local keyword search. A hosted LLM receives the prompts and source text it processes. For the optional upstream Cloud backend, set `GRAPH_BACKEND=zep` and `ZEP_API_KEY`. Create a new project when changing graph backends.
+
+The first build downloads dependencies and the tokenizer data used by OASIS. Twitter simulations use OASIS's random recommender by default. Set `OASIS_TWITTER_RECSYS=twhin-bert` to use the upstream recommender that downloads a model on its first run.
+
+If dependency downloads are unreliable, set `MIROFISH_WHEEL_DIR` to a local directory of platform wheels matching the lock file. The build checks their hashes. If the API container needs an outbound proxy, see `HTTPS_PROXY` and `NO_PROXY` in `.env.example`.
+
+Run `./manager.sh` from the project root for an interactive menu to start, stop, inspect status, view recent logs, or rebuild. Startup prints the actual URL, and stopping preserves the data volume. You can also run `docker compose up -d --wait` and `docker compose stop` directly.
 
 ## 📬 Join the Conversation
 

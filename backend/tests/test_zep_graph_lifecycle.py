@@ -337,6 +337,8 @@ def test_graph_reset_and_memory_start_cannot_cross_between_delete_and_clear(
         project_id=project.project_id,
         graph_id=project.graph_id,
         status=SimulationStatus.READY,
+        enable_twitter=True,
+        enable_reddit=True,
     )
     delete_entered = threading.Event()
     allow_delete = threading.Event()

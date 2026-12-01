@@ -93,13 +93,13 @@ MiroFish 致力于打造映射现实的群体智能镜像，通过捕捉个体�
 
 ## 🚀 快速开始
 
-### 一、源码部署（推荐）
+### 一、源码开发
 
 #### 前置要求
 
 | 工具 | 版本要求 | 说明 | 安装检查 |
 |------|---------|------|---------|
-| **Node.js** | 18+ | 前端运行环境，包含 npm | `node -v` |
+| **Node.js** | 22.12+ | 前端运行环境，包含 npm | `node -v` |
 | **Python** | ≥3.11, ≤3.12 | 后端运行环境 | `python --version` |
 | **uv** | 最新版 | Python 包管理器 | `uv --version` |
 
@@ -115,16 +115,13 @@ cp .env.example .env
 **必需的环境变量：**
 
 ```env
-# LLM API配置（支持 OpenAI SDK 格式的任意 LLM API）
-# 推荐使用阿里百炼平台qwen-plus模型：https://bailian.console.aliyun.com/
-# 注意消耗较大，可先进行小于40轮的模拟尝试
+# 可替换成其他 OpenAI 兼容模型
 LLM_API_KEY=your_api_key
-LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-LLM_MODEL_NAME=qwen-plus
+LLM_BASE_URL=https://api.commandcode.ai/provider/v1
+LLM_MODEL_NAME=deepseek/deepseek-v4.1-flash
 
-# Zep Cloud 配置
-# 每月免费额度即可支撑简单使用：https://app.getzep.com/
-ZEP_API_KEY=your_zep_api_key
+# 本地知识图谱（默认）
+GRAPH_BACKEND=sqlite
 ```
 
 #### 2. 安装依赖
@@ -162,19 +159,29 @@ npm run backend   # 仅启动后端
 npm run frontend  # 仅启动前端
 ```
 
-### 二、Docker 部署
+### 二、Docker Compose 部署（推荐）
+
+复制配置模板，在 `.env` 填入 OpenAI 兼容接口的 URL、API Key 和模型 ID。
 
 ```bash
-# 1. 配置环境变量（同源码部署）
-cp .env.example .env
-
-# 2. 拉取镜像并启动
-docker compose up -d
+cp -n .env.example .env
+# 启动前编辑 .env
+docker compose up -d --build --wait
 ```
 
-默认会读取根目录下的 `.env`，并映射端口 `3000（前端）/5001（后端）`
+打开 [MiroFish](http://localhost:52371)。Compose 从当前仓库构建前后端。SQLite 图谱、上传文件、模拟记录和报告保存在 `app_data` 数据卷中。服务默认绑定本机回环地址，可通过 `MIROFISH_PORT` 修改端口。
 
-> 在 `docker-compose.yml` 中已通过注释提供加速镜像地址，可按需替换
+#### 从旧版 Compose 升级
+
+如果旧版把数据保存在 `backend/uploads`，先停止旧版容器，再在本仓库的 `.env` 加上 `MIROFISH_UPLOADS_SOURCE=./backend/uploads`。旧目录不在本仓库时，填原目录的绝对路径。执行 `docker compose up -d --build --wait` 后，新 API 会直接读取该目录里的项目、模拟和报告。若旧项目使用 Zep Cloud，同时保留 `GRAPH_BACKEND=zep` 和原有的 `ZEP_API_KEY`，以便查询原图谱。
+
+SQLite 模式无需 Zep Cloud Key。实体和关系由配置的大模型抽取，图谱在本机用关键词检索。使用云端大模型时，模型请求会包含相关提示和素材。需要使用上游 Zep Cloud 模式时，可设置 `GRAPH_BACKEND=zep` 和 `ZEP_API_KEY`。切换图谱后端后请创建新项目。
+
+首次构建会下载依赖和 OASIS 使用的分词文件。Twitter 模拟默认使用 OASIS 的随机推荐器，无需额外模型。设置 `OASIS_TWITTER_RECSYS=twhin-bert` 可启用上游的 TwHIN-BERT 推荐器，该模式首次运行时会下载推荐模型。
+
+如果依赖下载不稳定，可用 `MIROFISH_WHEEL_DIR` 指向与目标平台和锁文件匹配的本地 wheel 目录，构建时会校验哈希。若 API 容器需要出站代理，可按 `.env.example` 配置 `HTTPS_PROXY` 和 `NO_PROXY`。
+
+日常管理可在项目根目录运行 `./manager.sh`。菜单提供启动、停止、查看状态、查看日志和重新构建。启动成功后会显示实际访问地址，停止时会保留数据卷。也可以直接使用 `docker compose up -d --wait` 和 `docker compose stop`。
 
 ## 📬 更多交流
 

@@ -27,6 +27,7 @@ _PROCESS_ZEP_API_KEY = os.environ.get("ZEP_API_KEY", "").strip()
 from zep_cloud import BatchAddItem
 from zep_cloud.types import SearchFilters
 
+from app.config import Config
 from app.services.graph_builder import BatchSubmission, GraphBuilderService
 from app.services.zep_entity_reader import ZepEntityReader
 from app.services.zep_graph_memory_updater import AgentActivity, ZepGraphMemoryUpdater
@@ -466,6 +467,7 @@ def _activities() -> Iterable[AgentActivity]:
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
     api_key = _require_process_api_key()
+    Config.GRAPH_BACKEND = "zep"
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     graph_id = args.graph_id or f"mirofish_zep_deep_{stamp}"

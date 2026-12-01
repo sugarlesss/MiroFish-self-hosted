@@ -4,6 +4,7 @@ Report API路由
 """
 
 import os
+import re
 import traceback
 import threading
 from flask import request, jsonify, send_file
@@ -20,6 +21,7 @@ from ..utils.logger import get_logger
 from ..utils.locale import t, get_locale, set_locale
 from ..utils.zep_lifecycle import (
     graph_lifecycle_lock,
+    get_graph_readers,
     register_graph_reader,
     unregister_graph_reader,
 )
@@ -40,7 +42,8 @@ def generate_report():
     请求（JSON）：
         {
             "simulation_id": "sim_xxxx",    // 必填，模拟ID
-            "force_regenerate": false        // 可选，强制重新生成
+            "force_regenerate": false,       // 可选，强制重新生成
+            "resume_report_id": "report_xxxx" // 可选，从失败报告继续
         }
     
     返回：
@@ -70,6 +73,13 @@ def generate_report():
                 "success": False,
                 "error": "force_regenerate must be a JSON boolean",
             }), 400
+        resume_id = data.get("resume_report_id")
+        if resume_id is not None and (
+            not isinstance(resume_id, str) or not re.fullmatch(r"report_[0-9a-f]{12}", resume_id)
+        ):
+            return jsonify({"success": False, "error": "Invalid resume_report_id"}), 400
+        if resume_id and force_regenerate:
+            return jsonify({"success": False, "error": "Choose either resume or force_regenerate"}), 400
         
         # 获取模拟信息
         manager = SimulationManager()
@@ -154,7 +164,7 @@ def generate_report():
         
         # 提前生成 report_id，以便立即返回给前端
         import uuid
-        report_id = f"report_{uuid.uuid4().hex[:12]}"
+        report_id = resume_id or f"report_{uuid.uuid4().hex[:12]}"
         
         # Register the background report as a graph reader under the same lock
         # used by graph deletion and updater startup. A lock itself cannot be
@@ -211,7 +221,20 @@ def generate_report():
             # Cached-report reuse is now part of the same atomic barrier, so a
             # concurrent rerun cannot make the returned report stale between
             # the status check and response.
-            if not force_regenerate:
+            if resume_id:
+                if report_id in get_graph_readers(graph_id):
+                    return jsonify({"success": False, "error": "Report is already generating"}), 409
+                previous = ReportManager.get_report(report_id)
+                if previous is None or previous.simulation_id != simulation_id or previous.graph_id != graph_id:
+                    return jsonify({"success": False, "error": "Report does not match this simulation"}), 404
+                if previous.status != ReportStatus.FAILED:
+                    return jsonify({"success": False, "error": "Only failed reports can be resumed"}), 409
+                if (
+                    refreshed_run_state.started_at and previous.created_at
+                    and refreshed_run_state.started_at > previous.created_at
+                ):
+                    return jsonify({"success": False, "error": "The simulation has been rerun since this report was created"}), 409
+            elif not force_regenerate:
                 existing_report = ReportManager.get_report_by_simulation(
                     simulation_id
                 )
@@ -267,7 +290,8 @@ def generate_report():
 
                     report = agent.generate_report(
                         progress_callback=progress_callback,
-                        report_id=report_id
+                        report_id=report_id,
+                        **({"resume": True} if resume_id else {}),
                     )
                     ReportManager.save_report(report)
 

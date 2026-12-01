@@ -433,7 +433,7 @@ class SimulationRunner:
             }
             if (
                 existing and existing.runner_status in active_statuses
-            ) or ZepGraphMemoryManager.get_updater(simulation_id) is not None:
+            ) or simulation_id in cls._processes or ZepGraphMemoryManager.get_updater(simulation_id) is not None:
                 raise ValueError(f"模拟已在运行或结束处理中: {simulation_id}")
             cls._save_run_state(state)
         
@@ -462,20 +462,11 @@ class SimulationRunner:
         else:
             cls._graph_memory_enabled[simulation_id] = False
         
-        # 确定运行哪个脚本（脚本位于 backend/scripts/ 目录）
-        if platform == "twitter":
-            script_name = "run_twitter_simulation.py"
-            state.twitter_running = True
-        elif platform == "reddit":
-            script_name = "run_reddit_simulation.py"
-            state.reddit_running = True
-        else:
-            script_name = "run_parallel_simulation.py"
-            state.twitter_running = True
-            state.reddit_running = True
-        
-        script_path = os.path.join(cls.SCRIPTS_DIR, script_name)
-        
+        # All platform modes emit the same action and completion logs.
+        state.twitter_running = platform in {"twitter", "parallel"}
+        state.reddit_running = platform in {"reddit", "parallel"}
+        script_path = os.path.join(cls.SCRIPTS_DIR, "run_parallel_simulation.py")
+
         if not os.path.exists(script_path):
             cleanup_error = None
             if cls._graph_memory_enabled.get(simulation_id, False):
@@ -520,6 +511,9 @@ class SimulationRunner:
                 "--config", config_path,  # 使用完整配置文件路径
             ]
             
+            if platform in {"twitter", "reddit"}:
+                cmd.append(f"--{platform}-only")
+
             # 如果指定了最大轮数，添加到命令行参数
             if max_rounds is not None and max_rounds > 0:
                 cmd.extend(["--max-rounds", str(max_rounds)])
@@ -617,6 +611,33 @@ class SimulationRunner:
         return state
     
     @classmethod
+    def _publish_run_result(cls, state, status, error=None):
+        """Drain accepted graph writes while holding the run's finalization lock."""
+        simulation_id = state.simulation_id
+        state.twitter_running = False
+        state.reddit_running = False
+        if cls._graph_memory_enabled.get(simulation_id, False):
+            state.runner_status = RunnerStatus.STOPPING
+            cls._save_run_state(state)
+            cls._sync_simulation_status(simulation_id, RunnerStatus.STOPPING)
+            try:
+                ZepGraphMemoryManager.stop_updater(simulation_id)
+                cls._graph_memory_enabled.pop(simulation_id, None)
+            except Exception as exc:
+                status = RunnerStatus.FAILED
+                error = f"图谱写入未完整完成: {exc}"
+
+        state.runner_status = status
+        state.error = error
+        state.completed_at = datetime.now().isoformat()
+        cls._save_run_state(state)
+        cls._sync_simulation_status(simulation_id, status, error)
+        if status == RunnerStatus.FAILED:
+            logger.error(f"模拟失败: {simulation_id}, error={state.error}")
+        else:
+            logger.info(f"模拟结束: {simulation_id}, status={status.value}")
+
+    @classmethod
     def _monitor_simulation(cls, simulation_id: str, locale: str = 'zh'):
         """监控模拟进程，解析动作日志"""
         set_locale(locale)
@@ -638,7 +659,12 @@ class SimulationRunner:
         monitor_error: Exception | None = None
         exit_code: int | None = None
         try:
-            while process.poll() is None:  # 进程仍在运行
+            while process.poll() is None:
+                if state.runner_status in {RunnerStatus.COMPLETED, RunnerStatus.FAILED}:
+                    # The completed environment can stay alive for interviews.
+                    time.sleep(2)
+                    continue
+
                 # 读取 Twitter 动作日志
                 if os.path.exists(twitter_actions_log):
                     twitter_position = cls._read_action_log(
@@ -651,10 +677,20 @@ class SimulationRunner:
                         reddit_actions_log, reddit_position, state, "reddit"
                     )
                 
-                # 更新状态
-                cls._save_run_state(state)
+                if cls._check_all_platforms_completed(state) and cls.check_env_alive(simulation_id):
+                    # The IPC marker is written after every platform has flushed
+                    # its last action. The process now only serves interviews.
+                    with cls._finalization_lock(simulation_id):
+                        if (
+                            state.runner_status == RunnerStatus.RUNNING
+                            and simulation_id not in cls._manual_stop_requests
+                        ):
+                            cls._publish_run_result(state, RunnerStatus.COMPLETED)
+
+                if state.runner_status in {RunnerStatus.RUNNING, RunnerStatus.STOPPING}:
+                    cls._save_run_state(state)
                 time.sleep(2)
-            
+
             # 进程结束后，最后读取一次日志
             if os.path.exists(twitter_actions_log):
                 cls._read_action_log(twitter_actions_log, twitter_position, state, "twitter")
@@ -677,6 +713,7 @@ class SimulationRunner:
                     state = latest_state
 
                 if state.runner_status not in {
+                    RunnerStatus.COMPLETED,
                     RunnerStatus.STOPPED,
                     RunnerStatus.FAILED,
                 }:
@@ -704,44 +741,7 @@ class SimulationRunner:
                             f"进程退出码: {exit_code}, 错误: {error_info}"
                         )
 
-                    state.twitter_running = False
-                    state.reddit_running = False
-
-                    if cls._graph_memory_enabled.get(simulation_id, False):
-                        # STOPPING is a non-terminal ingestion barrier. The UI
-                        # and report API must not observe COMPLETED until every
-                        # accepted episode is processed by Zep Cloud.
-                        state.runner_status = RunnerStatus.STOPPING
-                        cls._save_run_state(state)
-                        cls._sync_simulation_status(
-                            simulation_id,
-                            RunnerStatus.STOPPING,
-                        )
-                        try:
-                            ZepGraphMemoryManager.stop_updater(simulation_id)
-                            cls._graph_memory_enabled.pop(simulation_id, None)
-                            logger.info(
-                                "已停止图谱记忆更新: simulation_id=%s",
-                                simulation_id,
-                            )
-                        except Exception as error:
-                            logger.error(f"停止图谱记忆更新器失败: {error}")
-                            desired_status = RunnerStatus.FAILED
-                            error_message = f"Zep图谱写入未完整完成: {error}"
-
-                    state.runner_status = desired_status
-                    state.error = error_message
-                    state.completed_at = datetime.now().isoformat()
-                    cls._save_run_state(state)
-                    cls._sync_simulation_status(
-                        simulation_id,
-                        desired_status,
-                        error_message,
-                    )
-                    if desired_status == RunnerStatus.COMPLETED:
-                        logger.info(f"模拟完成: {simulation_id}")
-                    else:
-                        logger.error(f"模拟失败: {simulation_id}, error={state.error}")
+                    cls._publish_run_result(state, desired_status, error_message)
                 cls._manual_stop_requests.discard(simulation_id)
             
             # 清理进程资源
@@ -804,26 +804,27 @@ class SimulationRunner:
                                 
                                 # 检测 simulation_end 事件，标记平台已完成
                                 if event_type == "simulation_end":
+                                    total_rounds = action_data.get("total_rounds", 0)
                                     if platform == "twitter":
                                         state.twitter_completed = True
                                         state.twitter_running = False
+                                        state.twitter_current_round = max(state.twitter_current_round, total_rounds)
                                         logger.info(f"Twitter 模拟已完成: {state.simulation_id}, total_rounds={action_data.get('total_rounds')}, total_actions={action_data.get('total_actions')}")
                                     elif platform == "reddit":
                                         state.reddit_completed = True
                                         state.reddit_running = False
+                                        state.reddit_current_round = max(state.reddit_current_round, total_rounds)
                                         logger.info(f"Reddit 模拟已完成: {state.simulation_id}, total_rounds={action_data.get('total_rounds')}, total_actions={action_data.get('total_actions')}")
+                                    state.current_round = max(state.current_round, total_rounds)
                                     
                                     # 检查是否所有启用的平台都已完成
                                     # 如果只运行了一个平台，只检查那个平台
                                     # 如果运行了两个平台，需要两个都完成
                                     all_completed = cls._check_all_platforms_completed(state)
                                     if all_completed:
-                                        # Platform completion is only an input
-                                        # signal. The monitor publishes the
-                                        # terminal status after the process has
-                                        # exited and Zep ingestion has drained.
+                                        # Finalization belongs to the monitor.
                                         logger.info(
-                                            f"所有平台已结束，等待进程与图谱写入完成: "
+                                            f"所有平台已结束，等待图谱写入完成: "
                                             f"{state.simulation_id}"
                                         )
                                 
@@ -1629,7 +1630,7 @@ class SimulationRunner:
         获取所有正在运行的模拟ID列表
         """
         running = []
-        for sim_id, process in cls._processes.items():
+        for sim_id, process in list(cls._processes.items()):
             if process.poll() is None:
                 running.append(sim_id)
         return running
@@ -1907,7 +1908,10 @@ class SimulationRunner:
         
         try:
             response = ipc_client.send_close_env(timeout=timeout)
-            
+            monitor = cls._monitor_threads.get(simulation_id)
+            if response.status.value == "completed" and monitor is not None:
+                monitor.join(timeout=min(timeout, 5.0))
+
             return {
                 "success": response.status.value == "completed",
                 "message": "环境关闭命令已发送",

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import time
+import threading
 from functools import lru_cache
-from typing import Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 import httpx
 from zep_cloud.client import Zep
@@ -16,7 +17,12 @@ from .logger import get_logger
 
 logger = get_logger("mirofish.zep")
 
+if TYPE_CHECKING:
+    from .local_graph import LocalGraphClient
+
 T = TypeVar("T")
+_local_lock = threading.Lock()
+_local_client: LocalGraphClient | None = None
 
 ZEP_CLOUD_BASE_URL = "https://api.getzep.com/api/v2"
 # Keep request behavior aligned with the zep-cloud 3.25.0 SDK default that
@@ -62,8 +68,19 @@ def _cached_zep_client(api_key: str, timeout: float) -> Zep:
     )
 
 
-def get_zep_client(api_key: str | None = None, timeout: float | None = None) -> Zep:
-    """Return a process-shared, explicitly configured Zep Cloud client."""
+def get_zep_client(api_key: str | None = None, timeout: float | None = None) -> Zep | LocalGraphClient:
+    """Return the configured graph client for this API process."""
+
+    if Config.GRAPH_BACKEND == "sqlite":
+        from .local_graph import LocalGraphClient
+
+        global _local_client
+        with _local_lock:
+            if _local_client is None:
+                _local_client = LocalGraphClient(Config.LOCAL_GRAPH_DB)
+            return _local_client
+    if Config.GRAPH_BACKEND != "zep":
+        raise ValueError("GRAPH_BACKEND must be sqlite or zep")
 
     # zep-cloud gives ZEP_API_URL precedence even when base_url is explicit.
     # Reject it so this Cloud-only integration cannot silently target a

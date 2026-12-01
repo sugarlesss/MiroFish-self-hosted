@@ -4,6 +4,13 @@
     <div class="main-split-layout">
       <!-- LEFT PANEL: Report Style -->
       <div class="left-panel report-style" ref="leftPanel">
+        <div v-if="reportError" class="report-error-banner" role="alert">
+          <p>{{ $t('progress.reportFailed', { error: reportError }) }}</p>
+          <button type="button" :disabled="isResuming || !simulationId" @click="resumeReport">
+            {{ isResuming ? $t('common.loading') : $t('step4.resumeReport') }}
+          </button>
+          <p v-if="resumeError">{{ resumeError }}</p>
+        </div>
         <div v-if="reportOutline" class="report-content-wrapper">
           <!-- Report Header -->
           <div class="report-header-block">
@@ -66,7 +73,7 @@
         </div>
 
         <!-- Waiting State -->
-        <div v-if="!reportOutline" class="waiting-placeholder">
+        <div v-if="!reportOutline && !reportError" class="waiting-placeholder">
           <div class="waiting-animation">
             <div class="waiting-ring"></div>
             <div class="waiting-ring"></div>
@@ -393,7 +400,7 @@
 import { ref, computed, watch, onMounted, onUnmounted, nextTick, h, reactive } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { getAgentLog, getConsoleLog } from '../api/report'
+import { generateReport, getAgentLog, getConsoleLog } from '../api/report'
 
 const router = useRouter()
 const { t } = useI18n()
@@ -425,6 +432,9 @@ const expandedContent = ref(new Set())
 const expandedLogs = ref(new Set())
 const collapsedSections = ref(new Set())
 const isComplete = ref(false)
+const reportError = ref('')
+const resumeError = ref('')
+const isResuming = ref(false)
 const startTime = ref(null)
 const leftPanel = ref(null)
 const rightPanel = ref(null)
@@ -1707,12 +1717,14 @@ const QuickSearchDisplay = {
 
 // Computed
 const statusClass = computed(() => {
+  if (reportError.value) return 'error'
   if (isComplete.value) return 'completed'
   if (agentLogs.value.length > 0) return 'processing'
   return 'pending'
 })
 
 const statusText = computed(() => {
+  if (reportError.value) return t('common.failed')
   if (isComplete.value) return 'Completed'
   if (agentLogs.value.length > 0) return 'Generating...'
   return 'Waiting'
@@ -1751,7 +1763,7 @@ const displayLogs = computed(() => {
 
 // Workflow steps overview (status-based, no nested cards)
 const activeSectionIndex = computed(() => {
-  if (isComplete.value) return null
+  if (isComplete.value || reportError.value) return null
   if (currentSectionIndex.value) return currentSectionIndex.value
   if (totalSections.value > 0 && completedSections.value < totalSections.value) return completedSections.value + 1
   return null
@@ -1766,7 +1778,7 @@ const isPlanningStarted = computed(() => {
 })
 
 const isFinalizing = computed(() => {
-  return !isComplete.value && isPlanningDone.value && totalSections.value > 0 && completedSections.value >= totalSections.value
+  return !isComplete.value && !reportError.value && isPlanningDone.value && totalSections.value > 0 && completedSections.value >= totalSections.value
 })
 
 // 当前活跃的步骤（用于顶部显示）
@@ -2056,16 +2068,27 @@ const fetchAgentLog = async () => {
             isComplete.value = true
             currentSectionIndex.value = null  // 确保清除 loading 状态
             emit('update-status', 'completed')
-            stopPolling()
             // 滚动逻辑统一在循环结束后的 nextTick 中处理
           }
           
           if (log.action === 'report_start') {
             startTime.value = new Date(log.timestamp)
+            isComplete.value = false
+            if (reportError.value) {
+              reportError.value = ''
+              emit('update-status', 'processing')
+            }
+          }
+          if (log.action === 'error' && log.stage === 'failed') {
+            isComplete.value = false
+            reportError.value = log.details?.error || t('common.unknownError')
+            currentSectionIndex.value = null
+            emit('update-status', 'error')
           }
         })
         
         agentLogLine.value = res.data.from_line + newLogs.length
+        if (isComplete.value || reportError.value) stopPolling()
         
         nextTick(() => {
           if (rightPanel.value) {
@@ -2175,6 +2198,27 @@ const stopPolling = () => {
   }
 }
 
+const resumeReport = async () => {
+  isResuming.value = true
+  resumeError.value = ''
+  try {
+    const result = await generateReport({
+      simulation_id: props.simulationId,
+      resume_report_id: props.reportId
+    })
+    if (!result.success || result.data?.report_id !== props.reportId) {
+      throw new Error(result.error || t('common.unknownError'))
+    }
+    reportError.value = ''
+    emit('update-status', 'processing')
+    startPolling()
+  } catch (error) {
+    resumeError.value = error.message
+  } finally {
+    isResuming.value = false
+  }
+}
+
 // Lifecycle
 onMounted(() => {
   if (props.reportId) {
@@ -2200,6 +2244,8 @@ watch(() => props.reportId, (newId) => {
     expandedLogs.value = new Set()
     collapsedSections.value = new Set()
     isComplete.value = false
+    reportError.value = ''
+    resumeError.value = ''
     startTime.value = null
     
     startPolling()
@@ -2208,6 +2254,18 @@ watch(() => props.reportId, (newId) => {
 </script>
 
 <style scoped>
+.report-error-banner {
+  margin: 24px;
+  padding: 12px 16px;
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.report-error-banner button {
+  padding: 6px 12px;
+}
+
 .report-panel {
   height: 100%;
   display: flex;

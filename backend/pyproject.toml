@@ -12,6 +12,7 @@ dependencies = [
     # 核心框架
     "flask>=3.0.0",
     "flask-cors>=6.0.0",
+    "waitress==3.0.2",
     
     # LLM 相关
     "openai>=1.0.0",

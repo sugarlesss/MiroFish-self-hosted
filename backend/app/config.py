@@ -29,12 +29,14 @@ class Config:
     LLM_BASE_URL = os.environ.get('LLM_BASE_URL', 'https://api.openai.com/v1')
     LLM_MODEL_NAME = os.environ.get('LLM_MODEL_NAME', 'gpt-4o-mini')
     
-    # Zep配置
+    # 图谱配置
+    GRAPH_BACKEND = os.environ.get('GRAPH_BACKEND', 'sqlite').strip().lower()
     ZEP_API_KEY = os.environ.get('ZEP_API_KEY')
     
     # 文件上传配置
     MAX_CONTENT_LENGTH = 50 * 1024 * 1024  # 50MB
     UPLOAD_FOLDER = os.path.join(os.path.dirname(__file__), '../uploads')
+    LOCAL_GRAPH_DB = os.path.join(UPLOAD_FOLDER, 'graph.sqlite3')
     ALLOWED_EXTENSIONS = {'pdf', 'md', 'txt', 'markdown'}
     
     # 文本处理配置
@@ -61,15 +63,21 @@ class Config:
     REPORT_AGENT_TEMPERATURE = float(os.environ.get('REPORT_AGENT_TEMPERATURE', '0.5'))
     
     @classmethod
+    def graph_backend_configured(cls) -> bool:
+        return cls.GRAPH_BACKEND == 'sqlite' or (cls.GRAPH_BACKEND == 'zep' and bool(cls.ZEP_API_KEY))
+
+    @classmethod
     def validate(cls) -> list[str]:
         """验证必要配置"""
         errors: list[str] = []
         if not cls.LLM_API_KEY:
             errors.append("LLM_API_KEY 未配置")
-        if not cls.ZEP_API_KEY:
+        if cls.GRAPH_BACKEND not in {'sqlite', 'zep'}:
+            errors.append("GRAPH_BACKEND 必须是 sqlite 或 zep")
+        if cls.GRAPH_BACKEND == 'zep' and not cls.ZEP_API_KEY:
             errors.append("ZEP_API_KEY 未配置")
         if os.environ.get("ZEP_API_URL"):
-            errors.append("ZEP_API_URL 不受支持；MiroFish 仅连接 Zep Cloud")
+            errors.append("ZEP_API_URL 不受支持；Zep Cloud 模式使用固定的服务地址")
         if cls.DEBUG:
             import warnings
             warnings.warn("Flask DEBUG mode is enabled. Do not use in production.", RuntimeWarning)

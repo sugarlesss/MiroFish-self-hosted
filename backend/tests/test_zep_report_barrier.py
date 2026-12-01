@@ -146,12 +146,15 @@ def test_failed_ingestion_cannot_generate_a_report_after_restart(monkeypatch):
     assert "successfully completed" in body["error"]
 
 
-def test_report_reader_lease_blocks_graph_start_and_delete(monkeypatch):
+@pytest.mark.parametrize("resume", [False, True])
+def test_report_reader_lease_blocks_graph_start_and_delete(monkeypatch, resume):
     simulation = SimpleNamespace(
         simulation_id="sim-1",
         project_id="proj-1",
         graph_id="graph-1",
         status=SimulationStatus.READY,
+        enable_twitter=True,
+        enable_reddit=True,
     )
     project = SimpleNamespace(
         project_id="proj-1",
@@ -159,9 +162,16 @@ def test_report_reader_lease_blocks_graph_start_and_delete(monkeypatch):
         status=ProjectStatus.GRAPH_COMPLETED,
         simulation_requirement="mock requirement",
     )
-    run_state = SimpleNamespace(runner_status=RunnerStatus.COMPLETED)
+    run_state = SimpleNamespace(runner_status=RunnerStatus.COMPLETED, started_at="2026-12-01T08:00:00")
     worker_targets = []
     runner_calls = []
+    resume_options = []
+    restart_side_effects = []
+    resume_id = "report_abcdefabcdef"
+    previous = SimpleNamespace(
+        simulation_id="sim-1", graph_id="graph-1",
+        status=report_api.ReportStatus.FAILED, created_at="2026-12-01T09:00:00",
+    )
 
     class Tasks:
         def create_task(self, **_kwargs):
@@ -188,7 +198,8 @@ def test_report_reader_lease_blocks_graph_start_and_delete(monkeypatch):
         def __init__(self, **_kwargs):
             pass
 
-        def generate_report(self, *, progress_callback, report_id):
+        def generate_report(self, *, progress_callback, report_id, **options):
+            resume_options.append(options.get("resume", False))
             progress_callback("mock", 100, "done")
             return SimpleNamespace(
                 report_id=report_id,
@@ -239,11 +250,25 @@ def test_report_reader_lease_blocks_graph_start_and_delete(monkeypatch):
     monkeypatch.setattr(report_api, "ReportAgent", Agent)
     monkeypatch.setattr(report_api.threading, "Thread", ParkedThread)
     monkeypatch.setattr(
+        report_api.ReportManager, "get_report",
+        classmethod(lambda _cls, report_id: previous if report_id == resume_id else None),
+    )
+    monkeypatch.setattr(
         simulation_api.SimulationRunner,
         "start_simulation",
         classmethod(
             lambda _cls, **_kwargs: runner_calls.append(True)
         ),
+    )
+    monkeypatch.setattr(simulation_api, "_check_simulation_prepared", lambda _: (True, {}))
+    monkeypatch.setattr(simulation_api.SimulationRunner, "get_running_simulations", lambda: ["sim-1"])
+    monkeypatch.setattr(
+        simulation_api.SimulationRunner, "close_simulation_env",
+        lambda _: restart_side_effects.append("close"),
+    )
+    monkeypatch.setattr(
+        simulation_api.SimulationRunner, "cleanup_simulation_logs",
+        lambda _: restart_side_effects.append("cleanup") or {"success": True},
     )
     monkeypatch.setattr(
         graph_api.ZepGraphMemoryManager,
@@ -258,32 +283,44 @@ def test_report_reader_lease_blocks_graph_start_and_delete(monkeypatch):
 
     app = Flask(__name__)
     report_id = None
+    payload = {"simulation_id": "sim-1"}
+    if resume:
+        payload["resume_report_id"] = resume_id
     try:
         with app.test_request_context(
             "/api/report/generate",
             method="POST",
-            json={"simulation_id": "sim-1"},
+            json=payload,
         ):
             body, status = _json_result(report_api.generate_report())
         assert status == 200
         report_id = body["data"]["report_id"]
         assert get_graph_readers("graph-1") == [report_id]
         assert len(worker_targets) == 1
+        if resume:
+            assert report_id == resume_id
+            with app.test_request_context("/api/report/generate", method="POST", json=payload):
+                duplicate, duplicate_status = _json_result(report_api.generate_report())
+            assert duplicate_status == 409
+            assert "already generating" in duplicate["error"]
 
-        with app.test_request_context(
-            "/api/simulation/start",
-            method="POST",
-            json={
-                "simulation_id": "sim-1",
-                "enable_graph_memory_update": True,
-            },
-        ):
-            start_body, start_status = _json_result(
-                simulation_api.start_simulation()
-            )
-        assert start_status == 409
-        assert start_body["active_reports"] == [report_id]
+        simulation.status = SimulationStatus.COMPLETED
+        for graph_memory_update in (True, False):
+            with app.test_request_context(
+                "/api/simulation/start",
+                method="POST",
+                json={
+                    "simulation_id": "sim-1",
+                    "force": True,
+                    "enable_graph_memory_update": graph_memory_update,
+                },
+            ):
+                start_body, start_status = _json_result(simulation_api.start_simulation())
+            assert start_status == 409
+            assert start_body["active_reports"] == [report_id]
         assert runner_calls == []
+        assert restart_side_effects == []
+        assert simulation.status == SimulationStatus.COMPLETED
 
         with pytest.raises(graph_api.GraphInUseError, match=f"report:{report_id}"):
             graph_api._delete_cloud_graph_if_present("graph-1")
@@ -292,6 +329,7 @@ def test_report_reader_lease_blocks_graph_start_and_delete(monkeypatch):
         # release the lease even if report generation fails.
         worker_targets[0]()
         assert get_graph_readers("graph-1") == []
+        assert resume_options == [resume]
     finally:
         if report_id:
             unregister_graph_reader("graph-1", report_id)

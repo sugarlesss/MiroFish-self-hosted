@@ -285,7 +285,7 @@ def test_monitor_start_failure_terminates_the_spawned_process(monkeypatch, tmp_p
         }),
         encoding="utf-8",
     )
-    (scripts_dir / "run_twitter_simulation.py").write_text("pass\n", encoding="utf-8")
+    (scripts_dir / "run_parallel_simulation.py").write_text("pass\n", encoding="utf-8")
 
     class Process:
         pid = 123
@@ -482,3 +482,63 @@ def test_shutdown_drain_failure_remains_failed_and_retryable(monkeypatch):
         SimulationRunner._cleanup_done = False
         SimulationRunner._graph_memory_enabled.pop(simulation_id, None)
         SimulationRunner._manual_stop_requests.discard(simulation_id)
+
+
+def test_twitter_only_preparation_does_not_require_reddit_profiles(monkeypatch, tmp_path):
+    simulation_id = "sim-twitter"
+    simulation_dir = tmp_path / simulation_id
+    simulation_dir.mkdir()
+    (simulation_dir / "state.json").write_text(json.dumps({
+        "status": "stopped",
+        "enable_twitter": True,
+        "enable_reddit": False,
+        "config_generated": True,
+        "profiles_count": 2,
+    }))
+    (simulation_dir / "simulation_config.json").write_text("{}")
+    (simulation_dir / "twitter_profiles.csv").write_text("name\nA\nB\n")
+    monkeypatch.setattr(simulation_api.Config, "OASIS_SIMULATION_DATA_DIR", str(tmp_path))
+
+    ready, info = simulation_api._check_simulation_prepared(simulation_id)
+
+    assert ready
+    assert info["profiles_count"] == 2
+    assert "reddit_profiles.json" not in info["existing_files"]
+
+
+def test_finished_actions_drain_before_completion_while_interviews_stay_alive(monkeypatch, tmp_path):
+    simulation_id = "sim-interview"
+    log_dir = tmp_path / simulation_id / "twitter"
+    log_dir.mkdir(parents=True)
+    (log_dir / "actions.jsonl").write_text(
+        '{"event_type":"simulation_end","total_rounds":2,"total_actions":0}\n',
+        encoding="utf-8",
+    )
+    state = SimulationRunState(
+        simulation_id=simulation_id,
+        runner_status=RunnerStatus.RUNNING,
+        twitter_running=True,
+    )
+    statuses = []
+    poll_results = iter([None, 0])
+    process = SimpleNamespace(poll=lambda: next(poll_results), returncode=0)
+    monkeypatch.setitem(SimulationRunner._processes, simulation_id, process)
+    monkeypatch.setitem(SimulationRunner._graph_memory_enabled, simulation_id, True)
+    monkeypatch.setattr(SimulationRunner, "RUN_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(SimulationRunner, "get_run_state", lambda *_: state)
+    monkeypatch.setattr(SimulationRunner, "check_env_alive", lambda *_: True)
+    monkeypatch.setattr(SimulationRunner, "_save_run_state", lambda obj: statuses.append(obj.runner_status))
+    monkeypatch.setattr(SimulationRunner, "_sync_simulation_status", lambda *_: None)
+
+    def drain(run_id):
+        assert run_id == simulation_id
+        assert SimulationRunner._processes[run_id] is process
+        assert state.runner_status == RunnerStatus.STOPPING
+
+    monkeypatch.setattr(runner_module.ZepGraphMemoryManager, "stop_updater", drain)
+    monkeypatch.setattr(runner_module.time, "sleep", lambda _: None)
+
+    SimulationRunner._monitor_simulation(simulation_id)
+
+    assert statuses == [RunnerStatus.STOPPING, RunnerStatus.COMPLETED]
+    assert simulation_id not in SimulationRunner._processes

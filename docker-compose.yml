@@ -1,14 +1,42 @@
 services:
-  mirofish:
-    image: ghcr.io/666ghj/mirofish:latest
-    # 加速镜像（如拉取缓慢可替换上方地址）
-    # image: ghcr.nju.edu.cn/666ghj/mirofish:latest
-    container_name: mirofish
-    env_file:
-      - .env
-    ports:
-      - "3000:3000"
-      - "5001:5001"
-    restart: unless-stopped
+  api:
+    build:
+      context: .
+      target: api
+      additional_contexts:
+        wheels: ${MIROFISH_WHEEL_DIR:-./docker}
+    env_file: .env
+    environment:
+      FLASK_HOST: 0.0.0.0
+      FLASK_PORT: "5001"
+      FLASK_DEBUG: "false"
+    init: true
+    stop_grace_period: 60s
     volumes:
-      - ./backend/uploads:/app/backend/uploads
+      - "${MIROFISH_UPLOADS_SOURCE:-app_data}:/app/backend/uploads"
+    healthcheck:
+      test: ["CMD", ".venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/health', timeout=3).close()"]
+      start_period: 20s
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      target: web
+    ports:
+      - "127.0.0.1:${MIROFISH_PORT:-52371}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
+
+volumes:
+  app_data:

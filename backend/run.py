@@ -2,6 +2,7 @@
 MiroFish Backend 启动入口
 """
 
+import argparse
 import os
 import sys
 
@@ -24,6 +25,10 @@ from app.config import Config
 
 def main():
     """主函数"""
+    parser = argparse.ArgumentParser(description="Run the MiroFish API")
+    parser.add_argument("--production", action="store_true", help="Serve the API with Waitress")
+    args = parser.parse_args()
+
     # 验证配置
     errors = Config.validate()
     if errors:
@@ -33,6 +38,16 @@ def main():
         print("\n请检查 .env 文件中的配置")
         sys.exit(1)
     
+    if args.production and Config.GRAPH_BACKEND == 'sqlite':
+        from app.utils.zep import get_zep_client
+
+        get_zep_client()
+
+    if args.production or not Config.DEBUG or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        from app.services.report_agent import ReportManager
+
+        ReportManager.recover_interrupted_reports()
+
     # 创建应用
     app = create_app()
     
@@ -42,7 +57,12 @@ def main():
     debug = Config.DEBUG
     
     # 启动服务
-    app.run(host=host, port=port, debug=debug, threaded=True)
+    if args.production:
+        from waitress import serve
+
+        serve(app, host=host, port=port, threads=8, channel_timeout=320)
+    else:
+        app.run(host=host, port=port, debug=debug, threaded=True)
 
 
 if __name__ == '__main__':

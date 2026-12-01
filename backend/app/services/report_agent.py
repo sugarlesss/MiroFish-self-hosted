@@ -18,6 +18,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 
+import httpx
+from openai import APIConnectionError
+
 from ..config import Config
 from ..utils.llm_client import LLMClient
 from ..utils.logger import get_logger
@@ -909,7 +912,7 @@ class ReportAgent:
         self.simulation_id = simulation_id
         self.simulation_requirement = simulation_requirement
         
-        self.llm = llm_client or LLMClient()
+        self.llm = llm_client or LLMClient(timeout=httpx.Timeout(120, connect=12), max_retries=1)
         self.zep_tools = zep_tools or ZepToolsService()
         
         # 工具定义
@@ -1076,23 +1079,47 @@ class ReportAgent:
 
         支持的格式（按优先级）：
         1. <tool_call>{"name": "tool_name", "parameters": {...}}</tool_call>
-        2. 裸 JSON（响应整体或单行就是一个工具调用 JSON）
+        2. DeepSeek DSML 工具调用
+        3. 裸 JSON（响应整体或单行就是一个工具调用 JSON）
         """
         tool_calls = []
 
         # 格式1: XML风格（标准格式）
-        xml_pattern = r'<tool_call>\s*(\{.*?\})\s*</tool_call>'
+        marker = r'[｜|]{1,2}DSML[｜|]{1,2}'
+        xml_pattern = rf'<tool_call>\s*(\{{.*?\}})\s*(?:</tool_call>|</{marker}\s*parameter>)'
         for match in re.finditer(xml_pattern, response, re.DOTALL):
             try:
                 call_data = json.loads(match.group(1))
-                tool_calls.append(call_data)
+                if self._is_valid_tool_call(call_data):
+                    tool_calls.append(call_data)
             except json.JSONDecodeError:
                 pass
 
         if tool_calls:
             return tool_calls
 
-        # 格式2: 兜底 - LLM 直接输出裸 JSON（没包 <tool_call> 标签）
+        block_pattern = rf'<{marker}\s*calls>(.*?)</{marker}\s*calls>'
+        invoke_pattern = rf'<{marker}\s*invoke\s+name="([^"]+)">(.*?)</{marker}\s*invoke>'
+        parameter_pattern = (
+            rf'<{marker}\s*parameter\s+name="([^"]+)"\s+string="(true|false)">'
+            rf'(.*?)</{marker}\s*parameter>'
+        )
+        for block in re.findall(block_pattern, response, re.DOTALL):
+            for name, body in re.findall(invoke_pattern, block, re.DOTALL):
+                try:
+                    parameters = {
+                        key: value if is_string == "true" else json.loads(value)
+                        for key, is_string, value in re.findall(parameter_pattern, body, re.DOTALL)
+                    }
+                except json.JSONDecodeError:
+                    continue
+                call = parameters if name == "tool_call" else {"name": name, "parameters": parameters}
+                if self._is_valid_tool_call(call):
+                    tool_calls.append(call)
+        if tool_calls:
+            return tool_calls
+
+        # 兜底 - LLM 直接输出裸 JSON（没包 <tool_call> 标签）
         # 只在格式1未匹配时尝试，避免误匹配正文中的 JSON
         stripped = response.strip()
         if stripped.startswith('{') and stripped.endswith('}'):
@@ -1121,14 +1148,18 @@ class ReportAgent:
         """校验解析出的 JSON 是否是合法的工具调用"""
         # 支持 {"name": ..., "parameters": ...} 和 {"tool": ..., "params": ...} 两种键名
         tool_name = data.get("name") or data.get("tool")
-        if tool_name and tool_name in self.VALID_TOOL_NAMES:
-            # 统一键名为 name / parameters
-            if "tool" in data:
-                data["name"] = data.pop("tool")
-            if "params" in data and "parameters" not in data:
-                data["parameters"] = data.pop("params")
+        parameters = data.get("parameters", data.get("params", {}))
+        if isinstance(tool_name, str) and tool_name in self.VALID_TOOL_NAMES and isinstance(parameters, dict):
+            while set(parameters) == {"parameters"} and isinstance(parameters["parameters"], dict):
+                parameters = parameters["parameters"]
+            data.clear()
+            data.update(name=tool_name, parameters=parameters)
             return True
         return False
+
+    @staticmethod
+    def _contains_tool_markup(response: str) -> bool:
+        return "<tool_call" in response or bool(re.search(r'<[/]?[｜|]{1,2}DSML', response))
     
     def _get_tools_description(self) -> str:
         """生成工具描述文本"""
@@ -1257,6 +1288,14 @@ class ReportAgent:
                 ]
             )
     
+    def _chat_for_section(self, messages, section_title):
+        try:
+            return self.llm.chat(messages=messages, temperature=0.5, max_tokens=4096)
+        except APIConnectionError as error:
+            logger.warning("报告章节模型请求连接异常，重试一次 [%s] %s", section_title, type(error.__cause__ or error).__name__)
+            time.sleep(1)
+            return self.llm.chat(messages=messages, temperature=0.5, max_tokens=4096)
+
     def _generate_section_react(
         self, 
         section: ReportSection,
@@ -1341,11 +1380,7 @@ class ReportAgent:
                 )
             
             # 调用LLM
-            response = self.llm.chat(
-                messages=messages,
-                temperature=0.5,
-                max_tokens=4096
-            )
+            response = self._chat_for_section(messages, section.title)
 
             # 检查 LLM 返回是否为 None（API 异常或内容为空）
             if response is None:
@@ -1495,8 +1530,8 @@ class ReportAgent:
                 if unused_tools and tool_calls_count < self.MAX_TOOL_CALLS_PER_SECTION:
                     unused_hint = REACT_UNUSED_TOOLS_HINT.format(unused_list="、".join(unused_tools))
 
-                cleaned_response = ReportAgent._strip_fake_tool_results(response)
-                messages.append({"role": "assistant", "content": cleaned_response})
+                canonical_call = json.dumps(call, ensure_ascii=False)
+                messages.append({"role": "assistant", "content": f"<tool_call>{canonical_call}</tool_call>"})
                 messages.append({
                     "role": "user",
                     "content": REACT_OBSERVATION_TEMPLATE.format(
@@ -1512,6 +1547,12 @@ class ReportAgent:
 
             # ── 情况3：既没有工具调用，也没有 Final Answer ──
             cleaned_response = ReportAgent._strip_fake_tool_results(response)
+            if self._contains_tool_markup(cleaned_response):
+                messages.append({"role": "user", "content": (
+                    '工具调用无法解析。请用完整的 <tool_call>{"name":"...","parameters":{...}}</tool_call>，'
+                    '或用 Final Answer: 开头返回章节正文。'
+                )})
+                continue
             messages.append({"role": "assistant", "content": cleaned_response})
 
             if tool_calls_count < min_tool_calls:
@@ -1547,11 +1588,7 @@ class ReportAgent:
         logger.warning(t('report.sectionMaxIter', title=section.title))
         messages.append({"role": "user", "content": REACT_FORCE_FINAL_MSG})
         
-        response = self.llm.chat(
-            messages=messages,
-            temperature=0.5,
-            max_tokens=4096
-        )
+        response = self._chat_for_section(messages, section.title)
 
         # 检查强制收尾时 LLM 返回是否为 None
         if response is None:
@@ -1559,6 +1596,8 @@ class ReportAgent:
             final_answer = t('report.sectionGenFailedContent')
         elif "Final Answer:" in response:
             final_answer = response.split("Final Answer:")[-1].strip()
+        elif self._contains_tool_markup(response) or self._parse_tool_calls(response):
+            raise ValueError(f"模型未返回章节正文：{section.title}")
         else:
             final_answer = response
         
@@ -1576,7 +1615,8 @@ class ReportAgent:
     def generate_report(
         self, 
         progress_callback: Optional[Callable[[str, int, str], None]] = None,
-        report_id: Optional[str] = None
+        report_id: Optional[str] = None,
+        resume: bool = False,
     ) -> Report:
         """
         生成完整报告（分章节实时输出）
@@ -1606,14 +1646,26 @@ class ReportAgent:
             report_id = f"report_{uuid.uuid4().hex[:12]}"
         start_time = datetime.now()
         
-        report = Report(
-            report_id=report_id,
-            simulation_id=self.simulation_id,
-            graph_id=self.graph_id,
-            simulation_requirement=self.simulation_requirement,
-            status=ReportStatus.PENDING,
-            created_at=datetime.now().isoformat()
-        )
+        saved_sections = {}
+        if resume:
+            report = ReportManager.get_report(report_id)
+            if (not report or report.status != ReportStatus.FAILED
+                or report.simulation_id != self.simulation_id or report.graph_id != self.graph_id):
+                raise ValueError("Only a failed report for the same simulation and graph can be resumed")
+            saved_sections = {
+                item["section_index"]: item["content"]
+                for item in ReportManager.get_generated_sections(report_id)
+            }
+            report.error = None
+        else:
+            report = Report(
+                report_id=report_id,
+                simulation_id=self.simulation_id,
+                graph_id=self.graph_id,
+                simulation_requirement=self.simulation_requirement,
+                status=ReportStatus.PENDING,
+                created_at=datetime.now().isoformat()
+            )
         
         # 已完成的章节标题列表（用于进度追踪）
         completed_section_titles = []
@@ -1633,46 +1685,25 @@ class ReportAgent:
             # 初始化控制台日志记录器（console_log.txt）
             self.console_logger = ReportConsoleLogger(report_id)
             
-            ReportManager.update_progress(
-                report_id, "pending", 0, t('progress.initReport'),
-                completed_sections=[]
-            )
-            ReportManager.save_report(report)
-            
-            # 阶段1: 规划大纲
-            report.status = ReportStatus.PLANNING
-            ReportManager.update_progress(
-                report_id, "planning", 5, t('progress.startPlanningOutline'),
-                completed_sections=[]
-            )
-            
-            # 记录规划开始日志
-            self.report_logger.log_planning_start()
-            
-            if progress_callback:
-                progress_callback("planning", 0, t('progress.startPlanningOutline'))
-            
-            outline = self.plan_outline(
-                progress_callback=lambda stage, prog, msg: 
-                    progress_callback(stage, prog // 5, msg) if progress_callback else None
-            )
-            report.outline = outline
-            
-            # 记录规划完成日志
-            self.report_logger.log_planning_complete(outline.to_dict())
-            
-            # 保存大纲到文件
-            ReportManager.save_outline(report_id, outline)
-            ReportManager.update_progress(
-                report_id, "planning", 15, t('progress.outlineDone', count=len(outline.sections)),
-                completed_sections=[]
-            )
-            ReportManager.save_report(report)
-            
-            logger.info(t('report.outlineSavedToFile', reportId=report_id))
-            
-            # 阶段2: 逐章节生成（分章节保存）
+            outline = report.outline
+            if outline is None:
+                report.status = ReportStatus.PLANNING
+                ReportManager.save_report(report)
+                ReportManager.update_progress(
+                    report_id, "planning", 5, t('progress.startPlanningOutline')
+                )
+                self.report_logger.log_planning_start()
+                if progress_callback:
+                    progress_callback("planning", 0, t('progress.startPlanningOutline'))
+                outline = self.plan_outline(
+                    progress_callback=lambda stage, prog, msg:
+                        progress_callback(stage, prog // 5, msg) if progress_callback else None
+                )
+                report.outline = outline
+                self.report_logger.log_planning_complete(outline.to_dict())
+
             report.status = ReportStatus.GENERATING
+            ReportManager.save_report(report)
             
             total_sections = len(outline.sections)
             generated_sections = []  # 保存内容用于上下文
@@ -1680,6 +1711,13 @@ class ReportAgent:
             for i, section in enumerate(outline.sections):
                 section_num = i + 1
                 base_progress = 20 + int((i / total_sections) * 70)
+                saved = saved_sections.get(section_num, "")
+                heading, _, saved_body = saved.partition("\n")
+                if heading == f"## {section.title}" and saved_body.strip():
+                    section.content = saved_body.strip()
+                    generated_sections.append(saved.strip())
+                    completed_section_titles.append(section.title)
+                    continue
                 
                 # 更新进度
                 ReportManager.update_progress(
@@ -1754,6 +1792,12 @@ class ReportAgent:
             
             # 计算总耗时
             total_time_seconds = (datetime.now() - start_time).total_seconds()
+
+            ReportManager.save_report(report)
+            ReportManager.update_progress(
+                report_id, "completed", 100, t('progress.reportComplete'),
+                completed_sections=completed_section_titles
+            )
             
             # 记录报告完成日志
             if self.report_logger:
@@ -1761,13 +1805,6 @@ class ReportAgent:
                     total_sections=total_sections,
                     total_time_seconds=total_time_seconds
                 )
-            
-            # 保存最终报告
-            ReportManager.save_report(report)
-            ReportManager.update_progress(
-                report_id, "completed", 100, t('progress.reportComplete'),
-                completed_sections=completed_section_titles
-            )
             
             if progress_callback:
                 progress_callback("completed", 100, t('progress.reportComplete'))
@@ -1948,6 +1985,60 @@ class ReportManager:
     
     # 报告存储目录
     REPORTS_DIR = os.path.join(Config.UPLOAD_FOLDER, 'reports')
+
+    @staticmethod
+    def _write_text(path: str, content: str) -> None:
+        temporary_path = path + '.tmp'
+        with open(temporary_path, 'w', encoding='utf-8') as stream:
+            stream.write(content)
+        os.replace(temporary_path, path)
+
+    @classmethod
+    def recover_interrupted_reports(cls) -> None:
+        """Mark jobs left behind by the previous API process as resumable."""
+        cls._ensure_reports_dir()
+        report_ids = {name.removesuffix('.json') for name in os.listdir(cls.REPORTS_DIR)
+                      if name.startswith('report_')}
+        for report_id in sorted(report_ids):
+            try:
+                report = cls.get_report(report_id)
+                if not report or report.status not in {
+                    ReportStatus.PENDING, ReportStatus.PLANNING, ReportStatus.GENERATING,
+                }:
+                    continue
+                report.error = t('report.interrupted')
+                error_log = ReportLogger(report_id)
+                log_path = cls._get_agent_log_path(report_id)
+                if os.path.exists(log_path) and os.path.getsize(log_path):
+                    with open(log_path, 'rb+') as log_file:
+                        log_file.seek(-1, os.SEEK_END)
+                        if log_file.read(1) != b'\n':
+                            log_file.write(b'\n')
+                logged_sections = {
+                    item['section_index'] for item in cls.get_agent_log_stream(report_id)
+                    if item.get('action') == 'section_complete'
+                }
+                completed_titles = []
+                outline_sections = report.outline.sections if report.outline else []
+                for item in cls.get_generated_sections(report_id):
+                    index = item['section_index']
+                    if not 1 <= index <= len(outline_sections):
+                        continue
+                    title = outline_sections[index - 1].title
+                    heading, _, body = item['content'].partition('\n')
+                    if heading == f'## {title}' and body.strip():
+                        completed_titles.append(title)
+                        if index not in logged_sections:
+                            error_log.log_section_full_complete(title, index, item['content'].strip())
+                cls.update_progress(
+                    report_id, 'failed', -1, t('progress.reportFailed', error=report.error),
+                    completed_sections=completed_titles,
+                )
+                error_log.log_error(report.error, 'failed')
+                report.status = ReportStatus.FAILED
+                cls.save_report(report)
+            except (OSError, ValueError, KeyError, TypeError):
+                logger.exception('Unable to recover interrupted report %s', report_id)
     
     @classmethod
     def _ensure_reports_dir(cls):
@@ -2133,8 +2224,7 @@ class ReportManager:
         """
         cls._ensure_report_folder(report_id)
         
-        with open(cls._get_outline_path(report_id), 'w', encoding='utf-8') as f:
-            json.dump(outline.to_dict(), f, ensure_ascii=False, indent=2)
+        cls._write_text(cls._get_outline_path(report_id), json.dumps(outline.to_dict(), ensure_ascii=False, indent=2))
         
         logger.info(t('report.outlineSaved', reportId=report_id))
     
@@ -2169,8 +2259,7 @@ class ReportManager:
         # 保存文件
         file_suffix = f"section_{section_index:02d}.md"
         file_path = os.path.join(cls._get_report_folder(report_id), file_suffix)
-        with open(file_path, 'w', encoding='utf-8') as f:
-            f.write(md_content)
+        cls._write_text(file_path, md_content)
 
         logger.info(t('report.sectionFileSaved', reportId=report_id, fileSuffix=file_suffix))
         return file_path
@@ -2269,8 +2358,7 @@ class ReportManager:
             "updated_at": datetime.now().isoformat()
         }
         
-        with open(cls._get_progress_path(report_id), 'w', encoding='utf-8') as f:
-            json.dump(progress_data, f, ensure_ascii=False, indent=2)
+        cls._write_text(cls._get_progress_path(report_id), json.dumps(progress_data, ensure_ascii=False, indent=2))
     
     @classmethod
     def get_progress(cls, report_id: str) -> Optional[Dict[str, Any]]:
@@ -2476,8 +2564,7 @@ class ReportManager:
         cls._ensure_report_folder(report.report_id)
         
         # 保存元信息JSON
-        with open(cls._get_report_path(report.report_id), 'w', encoding='utf-8') as f:
-            json.dump(report.to_dict(), f, ensure_ascii=False, indent=2)
+        cls._write_text(cls._get_report_path(report.report_id), json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
         
         # 保存大纲
         if report.outline:
@@ -2485,8 +2572,7 @@ class ReportManager:
         
         # 保存完整Markdown报告
         if report.markdown_content:
-            with open(cls._get_report_markdown_path(report.report_id), 'w', encoding='utf-8') as f:
-                f.write(report.markdown_content)
+            cls._write_text(cls._get_report_markdown_path(report.report_id), report.markdown_content)
         
         logger.info(t('report.reportSaved', reportId=report.report_id))
     
