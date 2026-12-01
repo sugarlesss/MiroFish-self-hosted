@@ -1,0 +1,98 @@
+.dockerignore
+  h_5bc410bcdf39bc 7
+.env.example
+  h_5bc410bcdf39bc 1-4,6-8,10-30
+Dockerfile
+  h_5bc410bcdf39bc 1-7,9-11,13-15,17,19-33,35-39,41-56,58-60,62-70
+README-ZH.md
+  h_5bc410bcdf39bc 96,102,118,120-121,123-124,162,164,166-169,172-182,184
+README.md
+  h_5bc410bcdf39bc 96,102,118,120-121,123-124,162,164,166-169,172-182,184
+backend/app/api/graph.py
+  h_5bc410bcdf39bc 487,885,913
+backend/app/api/report.py
+  h_5bc410bcdf39bc 7,24,45-46,76-82,167,224-237,293-294
+backend/app/api/simulation.py
+  h_5bc410bcdf39bc 90,127,160,275-276,300-315,335,1586-1595,1597-1603,1606,1608,1611,1617,1620-1717,1724,1726
+backend/app/config.py
+  h_5bc410bcdf39bc 32-33,39,65-68,75-77,80
+backend/app/services/graph_builder.py
+  h_5bc410bcdf39bc 68
+backend/app/services/oasis_profile_generator.py
+  h_5bc410bcdf39bc 268
+backend/app/services/report_agent.py
+  h_5bc410bcdf39bc 21-23,915,1082-1083,1088-1089,1093-1094,1101-1122,1151-1156,1159-1162,1291-1298,1383,1533-1534,1550-1555,1591,1599-1600,1618-1619,1649-1668,1688-1704,1706,1714-1720,1795-1800,1988-2041,2227,2262,2361,2567,2575
+backend/app/services/simulation_runner.py
+  h_5bc410bcdf39bc 436,465-469,514-516,613-639,662-667,680-691,693,716,744,807,811,816,818,825,827,1633,1911-1914
+backend/app/services/zep_entity_reader.py
+  h_5bc410bcdf39bc 81
+backend/app/services/zep_graph_memory_updater.py
+  h_5bc410bcdf39bc 257
+backend/app/services/zep_tools.py
+  h_5bc410bcdf39bc 431
+backend/app/utils/llm_client.py
+  h_5bc410bcdf39bc 98-101,110-114,117-118
+backend/app/utils/local_graph.py
+  h_5bc410bcdf39bc 1-528
+backend/app/utils/zep.py
+  h_5bc410bcdf39bc 7,9,20-22,24-25,71-83
+backend/pyproject.toml
+  h_5bc410bcdf39bc 15
+backend/run.py
+  h_5bc410bcdf39bc 5,28-31,41-50,60-65
+backend/scripts/run_parallel_simulation.py
+  h_5bc410bcdf39bc 171-172,1159-1168
+backend/scripts/validate_zep_cloud_integration.py
+  h_5bc410bcdf39bc 30,470
+backend/tests/test_local_graph.py
+  h_5bc410bcdf39bc 1-120
+backend/tests/test_report_recovery.py
+  h_5bc410bcdf39bc 1-111
+backend/tests/test_zep_graph_lifecycle.py
+  h_5bc410bcdf39bc 340-341
+backend/tests/test_zep_report_barrier.py
+  h_5bc410bcdf39bc 149-150,156-157,165,168-174,201-202,252-255,263-272,286-288,293,300-305,307-320,322-323,332
+backend/tests/test_zep_retry_and_client.py
+  h_5bc410bcdf39bc 53,77,85
+backend/tests/test_zep_simulation_barrier.py
+  h_5bc410bcdf39bc 288,485-544
+backend/uv.lock
+  h_5bc410bcdf39bc 1002,1035,2674-2682
+doc/cases/2026-12-01-vocational-training/模拟提示词.md
+  h_5bc410bcdf39bc 1-40
+doc/cases/2026-12-01-vocational-training/现实种子.md
+  h_5bc410bcdf39bc 1-28
+doc/changelog/index.md
+  h_5bc410bcdf39bc 1-6
+doc/dev/plan.md
+  h_5bc410bcdf39bc 1-59
+docker-compose.yml
+  h_5bc410bcdf39bc 2-28,30-38,40-42
+docker/nginx.conf
+  h_5bc410bcdf39bc 1-21
+frontend/src/api/index.js
+  h_5bc410bcdf39bc 6
+frontend/src/components/Step4Report.vue
+  h_5bc410bcdf39bc 7-13,76,403,435-437,1720,1727,1766,1781,2076-2086,2091,2201-2221,2247-2248,2257-2268
+frontend/src/views/Process.vue
+  h_5bc410bcdf39bc 320
+frontend/src/views/ReportView.vue
+  h_5bc410bcdf39bc 117-119
+locales/en.json
+  h_5bc410bcdf39bc 88,211,397,400,414,419,496,605
+locales/zh.json
+  h_5bc410bcdf39bc 88,211,397,400,414,419,496,605
+manager.sh
+  h_5bc410bcdf39bc 1-59
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ff308e2169922744792bfde06726b340d3135fe8",
+  "prompts": {},
+  "humans": {
+    "h_5bc410bcdf39bc": {
+      "author": "guobinjie <gbj02430943@taobao.com>"
+    }
+  }
+}
